@@ -1,0 +1,4 @@
+.env
+juna.db
+__pycache__/
+*.pyc

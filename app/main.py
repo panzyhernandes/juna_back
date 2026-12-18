@@ -1,0 +1,200 @@
+import os
+import re
+import uuid
+from contextlib import asynccontextmanager
+
+from fastapi import Depends, FastAPI, HTTPException
+from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field
+from sqlalchemy import select, update
+from sqlalchemy.orm import Session, selectinload
+
+from app.catalog import PRODUCTS
+from app.database import Customer, Purchase, PurchaseItem, get_session_factory
+from app.security import check_password, current_customer, db_session, hash_password, make_token
+
+EMAIL = re.compile(r'^[^@\s]+@[^@\s]+\.[^@\s]+$')
+
+
+class AuthIn(BaseModel):
+    email: str
+    password: str = Field(min_length=6, max_length=72)
+    name: str | None = None
+
+
+class EarnIn(BaseModel):
+    amount: int = Field(ge=1, le=30)
+
+
+class ItemIn(BaseModel):
+    id: str
+    qty: int = Field(ge=1, le=20)
+
+
+class PurchaseIn(BaseModel):
+    items: list[ItemIn] = Field(min_length=1, max_length=30)
+
+
+def customer_payload(customer: Customer):
+    return {
+        'id': customer.id,
+        'name': customer.name,
+        'email': customer.email,
+        'coins': customer.coins,
+    }
+
+
+def clean_email(value: str) -> str:
+    email = value.strip().lower()
+    if not EMAIL.match(email) or len(email) > 255:
+        raise HTTPException(status_code=422, detail='Esse e-mail não parece válido.')
+    return email
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    get_session_factory()
+    yield
+
+
+app = FastAPI(title='JUNA API', lifespan=lifespan)
+
+origins = [origin.strip() for origin in os.environ.get(
+    'CORS_ORIGINS',
+    'http://localhost:5173,http://127.0.0.1:5173',
+).split(',') if origin.strip()]
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=origins,
+    allow_methods=['*'],
+    allow_headers=['*'],
+)
+
+
+@app.exception_handler(RequestValidationError)
+def invalid_body(_request, _exc):
+    return JSONResponse(status_code=422, content={'detail': 'Confere os dados e tenta de novo.'})
+
+
+@app.get('/health')
+def health():
+    return {'ok': True}
+
+
+@app.post('/auth/register')
+def register(body: AuthIn, session: Session = Depends(db_session)):
+    name = (body.name or '').strip()
+    if len(name) < 2 or len(name) > 60:
+        raise HTTPException(status_code=422, detail='O nome precisa ter entre 2 e 60 letras.')
+    email = clean_email(body.email)
+    exists = session.scalar(select(Customer).where(Customer.email == email))
+    if exists:
+        raise HTTPException(status_code=409, detail='Esse e-mail já tem conta.')
+    customer = Customer(
+        id=str(uuid.uuid4()),
+        name=name,
+        email=email,
+        password_hash=hash_password(body.password),
+        coins=0,
+    )
+    session.add(customer)
+    session.commit()
+    return {'token': make_token(customer.id), 'user': customer_payload(customer)}
+
+
+@app.post('/auth/login')
+def login(body: AuthIn, session: Session = Depends(db_session)):
+    email = clean_email(body.email)
+    customer = session.scalar(select(Customer).where(Customer.email == email))
+    if customer is None or not check_password(body.password, customer.password_hash):
+        raise HTTPException(status_code=401, detail='E-mail ou senha não conferem.')
+    return {'token': make_token(customer.id), 'user': customer_payload(customer)}
+
+
+@app.get('/me')
+def me(customer: Customer = Depends(current_customer)):
+    return customer_payload(customer)
+
+
+@app.post('/coins')
+def earn(body: EarnIn, customer: Customer = Depends(current_customer), session: Session = Depends(db_session)):
+    session.execute(
+        update(Customer)
+        .where(Customer.id == customer.id)
+        .values(coins=Customer.coins + body.amount)
+    )
+    session.commit()
+    session.refresh(customer)
+    return {'coins': customer.coins}
+
+
+@app.post('/purchases')
+def buy(body: PurchaseIn, customer: Customer = Depends(current_customer), session: Session = Depends(db_session)):
+    lines = []
+    total = 0
+    for item in body.items:
+        product = PRODUCTS.get(item.id)
+        if product is None:
+            raise HTTPException(status_code=400, detail='Tem um item que a loja não reconhece.')
+        total += product['coins'] * item.qty
+        lines.append((item, product))
+    changed = session.execute(
+        update(Customer)
+        .where(Customer.id == customer.id, Customer.coins >= total)
+        .values(coins=Customer.coins - total)
+    )
+    if changed.rowcount != 1:
+        session.refresh(customer)
+        missing = total - customer.coins
+        raise HTTPException(status_code=400, detail=f'Faltam {missing} moedas no saldo.')
+    session.refresh(customer)
+    purchase = Purchase(id=str(uuid.uuid4()), customer_id=customer.id, total_coins=total)
+    session.add(purchase)
+    session.flush()
+    saved_items = []
+    for item, product in lines:
+        row = PurchaseItem(
+            id=str(uuid.uuid4()),
+            purchase_id=purchase.id,
+            product_id=item.id,
+            name=product['name'],
+            qty=item.qty,
+            coin_price=product['coins'],
+        )
+        session.add(row)
+        saved_items.append(row)
+    session.commit()
+    return {
+        'id': purchase.id,
+        'total_coins': total,
+        'coins': customer.coins,
+        'created_at': purchase.created_at.isoformat(),
+        'items': [
+            {'product_id': row.product_id, 'name': row.name, 'qty': row.qty, 'coin_price': row.coin_price}
+            for row in saved_items
+        ],
+    }
+
+
+@app.get('/purchases')
+def list_purchases(customer: Customer = Depends(current_customer), session: Session = Depends(db_session)):
+    rows = session.scalars(
+        select(Purchase)
+        .where(Purchase.customer_id == customer.id)
+        .options(selectinload(Purchase.items))
+        .order_by(Purchase.created_at.desc())
+    ).all()
+    return [
+        {
+            'id': purchase.id,
+            'total_coins': purchase.total_coins,
+            'created_at': purchase.created_at.isoformat(),
+            'items': [
+                {'product_id': item.product_id, 'name': item.name, 'qty': item.qty, 'coin_price': item.coin_price}
+                for item in purchase.items
+            ],
+        }
+        for purchase in rows
+    ]
