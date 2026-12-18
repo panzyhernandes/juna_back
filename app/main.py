@@ -3,7 +3,7 @@ import re
 import uuid
 from contextlib import asynccontextmanager
 
-from fastapi import Depends, FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select, update
 from sqlalchemy.orm import Session, selectinload
 
+from app.captcha import guard_auth, site_key
 from app.catalog import PRODUCTS
 from app.database import Customer, Purchase, PurchaseItem, get_session_factory
 from app.security import check_password, current_customer, db_session, hash_password, make_token
@@ -22,6 +23,8 @@ class AuthIn(BaseModel):
     email: str
     password: str = Field(min_length=6, max_length=72)
     name: str | None = None
+    captcha: str = ''
+    fax: str = ''
 
 
 class EarnIn(BaseModel):
@@ -84,8 +87,14 @@ def health():
     return {'ok': True}
 
 
+@app.get('/auth/captcha')
+def captcha_config():
+    return {'siteKey': site_key()}
+
+
 @app.post('/auth/register')
-def register(body: AuthIn, session: Session = Depends(db_session)):
+def register(body: AuthIn, request: Request, session: Session = Depends(db_session)):
+    guard_auth(body, request)
     name = (body.name or '').strip()
     if len(name) < 2 or len(name) > 60:
         raise HTTPException(status_code=422, detail='O nome precisa ter entre 2 e 60 letras.')
@@ -106,7 +115,8 @@ def register(body: AuthIn, session: Session = Depends(db_session)):
 
 
 @app.post('/auth/login')
-def login(body: AuthIn, session: Session = Depends(db_session)):
+def login(body: AuthIn, request: Request, session: Session = Depends(db_session)):
+    guard_auth(body, request)
     email = clean_email(body.email)
     customer = session.scalar(select(Customer).where(Customer.email == email))
     if customer is None or not check_password(body.password, customer.password_hash):
