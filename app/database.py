@@ -25,7 +25,8 @@ class Customer(Base):
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
     name: Mapped[str] = mapped_column(String(60))
     email: Mapped[str] = mapped_column(String(255), unique=True, index=True)
-    password_hash: Mapped[str] = mapped_column(String(255))
+    password_hash: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    google_id: Mapped[str | None] = mapped_column(String(255), unique=True, nullable=True)
     coins: Mapped[int] = mapped_column(Integer, default=0)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     purchases: Mapped[list['Purchase']] = relationship(back_populates='customer')
@@ -81,8 +82,17 @@ def create_session_factory():
     engine = create_engine(url, **kwargs)
     if url.startswith('sqlite'):
         Base.metadata.create_all(engine)
+        with engine.begin() as connection:
+            columns = {row[1] for row in connection.execute(text('pragma table_info(customers)'))}
+            if 'google_id' not in columns:
+                connection.execute(text('alter table customers add column google_id text'))
     else:
         statements = [part.strip() for part in SCHEMA.read_text(encoding='utf-8').split(';') if part.strip()]
+        statements.extend([
+            'alter table customers alter column password_hash drop not null',
+            'alter table customers add column if not exists google_id text',
+            'create unique index if not exists customers_google_id_key on customers (google_id)',
+        ])
         with engine.begin() as connection:
             for statement in statements:
                 connection.execute(text(statement))

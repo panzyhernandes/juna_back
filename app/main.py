@@ -11,9 +11,10 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select, update
 from sqlalchemy.orm import Session, selectinload
 
-from app.captcha import guard_auth, site_key
+from app.captcha import client_ip, guard_auth, site_key, too_many
 from app.catalog import PRODUCTS
 from app.database import Customer, Purchase, PurchaseItem, get_session_factory
+from app.google_auth import google_client_id, read_google_profile
 from app.security import check_password, current_customer, db_session, hash_password, make_token
 
 EMAIL = re.compile(r'^[^@\s]+@[^@\s]+\.[^@\s]+$')
@@ -25,6 +26,10 @@ class AuthIn(BaseModel):
     name: str | None = None
     captcha: str = ''
     fax: str = ''
+
+
+class GoogleIn(BaseModel):
+    credential: str
 
 
 class EarnIn(BaseModel):
@@ -92,6 +97,11 @@ def captcha_config():
     return {'siteKey': site_key()}
 
 
+@app.get('/auth/google')
+def google_config():
+    return {'clientId': google_client_id()}
+
+
 @app.post('/auth/register')
 def register(body: AuthIn, request: Request, session: Session = Depends(db_session)):
     guard_auth(body, request)
@@ -119,9 +129,41 @@ def login(body: AuthIn, request: Request, session: Session = Depends(db_session)
     guard_auth(body, request)
     email = clean_email(body.email)
     customer = session.scalar(select(Customer).where(Customer.email == email))
+    if customer is not None and not customer.password_hash:
+        raise HTTPException(status_code=401, detail='Essa conta entra com o Google.')
     if customer is None or not check_password(body.password, customer.password_hash):
         raise HTTPException(status_code=401, detail='E-mail ou senha não conferem.')
     return {'token': make_token(customer.id), 'user': customer_payload(customer)}
+
+
+@app.post('/auth/google')
+def google_login(body: GoogleIn, request: Request, session: Session = Depends(db_session)):
+    if too_many(client_ip(request)):
+        raise HTTPException(status_code=429, detail='Muitas tentativas. Espera um pouco e tenta de novo.')
+    profile = read_google_profile(body.credential)
+    email = clean_email(profile['email'])
+    customer = session.scalar(select(Customer).where(Customer.google_id == profile['google_id']))
+    created = False
+    if customer is None:
+        customer = session.scalar(select(Customer).where(Customer.email == email))
+        if customer is None:
+            customer = Customer(
+                id=str(uuid.uuid4()),
+                name=profile['name'],
+                email=email,
+                password_hash=None,
+                google_id=profile['google_id'],
+                coins=0,
+            )
+            session.add(customer)
+            created = True
+        elif customer.google_id and customer.google_id != profile['google_id']:
+            raise HTTPException(status_code=409, detail='Esse e-mail já está ligado a outra conta Google.')
+        else:
+            customer.google_id = profile['google_id']
+    session.commit()
+    session.refresh(customer)
+    return {'token': make_token(customer.id), 'user': customer_payload(customer), 'created': created}
 
 
 @app.get('/me')
