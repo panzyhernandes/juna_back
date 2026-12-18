@@ -60,7 +60,8 @@ class PurchaseItem(Base):
 
 
 def database_url():
-    raw = os.environ.get('DATABASE_URL', '').strip()
+    raw = os.environ.get('DATABASE_URL', '').strip() or os.environ.get('url_database', '').strip()
+    raw = raw.strip('"').strip("'")
     if not raw:
         return f"sqlite:///{(ROOT / 'juna.db').as_posix()}"
     if raw.startswith('postgres://'):
