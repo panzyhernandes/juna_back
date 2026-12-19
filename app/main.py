@@ -69,7 +69,7 @@ class PostPatch(BaseModel):
 MAX_AVATAR_LEN = 280_000
 MAX_POST_IMAGE_LEN = 700_000
 MAX_POSTS = 40
-AVATAR_SLOTS = frozenset({'doll', 'hair', 'top', 'bottom'})
+AVATAR_SLOTS = frozenset({'doll', 'eyes', 'hair', 'top', 'bottom'})
 
 
 def read_outfit(raw: str | None):
