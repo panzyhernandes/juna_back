@@ -36,6 +36,10 @@ class EarnIn(BaseModel):
     amount: int = Field(ge=1, le=30)
 
 
+class SpendIn(BaseModel):
+    amount: int = Field(ge=1, le=30)
+
+
 class ItemIn(BaseModel):
     id: str
     qty: int = Field(ge=1, le=20)
@@ -178,6 +182,22 @@ def earn(body: EarnIn, customer: Customer = Depends(current_customer), session: 
         .where(Customer.id == customer.id)
         .values(coins=Customer.coins + body.amount)
     )
+    session.commit()
+    session.refresh(customer)
+    return {'coins': customer.coins}
+
+
+@app.post('/coins/spend')
+def spend(body: SpendIn, customer: Customer = Depends(current_customer), session: Session = Depends(db_session)):
+    changed = session.execute(
+        update(Customer)
+        .where(Customer.id == customer.id, Customer.coins >= body.amount)
+        .values(coins=Customer.coins - body.amount)
+    )
+    if changed.rowcount != 1:
+        session.refresh(customer)
+        missing = body.amount - customer.coins
+        raise HTTPException(status_code=400, detail=f'Faltam {missing} moedas no saldo.')
     session.commit()
     session.refresh(customer)
     return {'coins': customer.coins}
