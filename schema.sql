@@ -9,6 +9,7 @@ create table if not exists customers (
   coins integer not null default 0 check (coins >= 0),
   bio text not null default '' check (char_length(bio) <= 280),
   avatar_data text,
+  avatar_outfit text,
   created_at timestamptz not null default now()
 );
 

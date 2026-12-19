@@ -30,6 +30,7 @@ class Customer(Base):
     coins: Mapped[int] = mapped_column(Integer, default=0)
     bio: Mapped[str] = mapped_column(String(280), default='')
     avatar_data: Mapped[str | None] = mapped_column(Text, nullable=True)
+    avatar_outfit: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     purchases: Mapped[list['Purchase']] = relationship(back_populates='customer')
     posts: Mapped[list['ProfilePost']] = relationship(back_populates='customer', cascade='all, delete-orphan')
@@ -83,6 +84,8 @@ def _sqlite_profile_columns(connection):
         connection.execute(text("alter table customers add column bio text not null default ''"))
     if 'avatar_data' not in columns:
         connection.execute(text('alter table customers add column avatar_data text'))
+    if 'avatar_outfit' not in columns:
+        connection.execute(text('alter table customers add column avatar_outfit text'))
 
 
 def database_url():
@@ -117,6 +120,7 @@ def create_session_factory():
             'create unique index if not exists customers_google_id_key on customers (google_id)',
             "alter table customers add column if not exists bio text not null default ''",
             'alter table customers add column if not exists avatar_data text',
+            'alter table customers add column if not exists avatar_outfit text',
         ])
         with engine.begin() as connection:
             for statement in statements:

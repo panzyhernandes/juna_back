@@ -1,3 +1,4 @@
+import json
 import os
 import re
 import uuid
@@ -53,6 +54,7 @@ class ProfilePatch(BaseModel):
     name: str | None = Field(default=None, min_length=2, max_length=60)
     bio: str | None = Field(default=None, max_length=280)
     avatar: str | None = None
+    avatar_outfit: dict | None = None
 
 
 class PostIn(BaseModel):
@@ -67,6 +69,35 @@ class PostPatch(BaseModel):
 MAX_AVATAR_LEN = 280_000
 MAX_POST_IMAGE_LEN = 700_000
 MAX_POSTS = 40
+AVATAR_SLOTS = frozenset({'doll', 'hair', 'top', 'bottom'})
+
+
+def read_outfit(raw: str | None):
+    if not raw:
+        return {}
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {key: value for key, value in data.items() if key in AVATAR_SLOTS and isinstance(value, str)}
+
+
+def clean_outfit(outfit: dict | None):
+    if outfit is None:
+        return None
+    cleaned = {}
+    for slot, product_id in outfit.items():
+        if slot not in AVATAR_SLOTS:
+            continue
+        pid = (product_id or '').strip()
+        if not pid:
+            continue
+        if pid not in PRODUCTS:
+            raise HTTPException(status_code=422, detail='Tem uma peca que a loja nao reconhece.')
+        cleaned[slot] = pid
+    return cleaned
 
 
 def image_data_url(value: str, limit: int) -> str:
@@ -86,6 +117,7 @@ def customer_payload(customer: Customer):
         'coins': customer.coins,
         'bio': customer.bio or '',
         'avatar': customer.avatar_data,
+        'avatar_outfit': read_outfit(customer.avatar_outfit),
     }
 
 
@@ -227,6 +259,9 @@ def patch_profile(body: ProfilePatch, customer: Customer = Depends(current_custo
             customer.avatar_data = None
         else:
             customer.avatar_data = image_data_url(body.avatar, MAX_AVATAR_LEN)
+    if body.avatar_outfit is not None:
+        cleaned = clean_outfit(body.avatar_outfit)
+        customer.avatar_outfit = json.dumps(cleaned or {})
     session.commit()
     session.refresh(customer)
     return customer_payload(customer)
