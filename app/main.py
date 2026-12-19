@@ -13,7 +13,7 @@ from sqlalchemy.orm import Session, selectinload
 
 from app.captcha import client_ip, guard_auth, site_key, too_many
 from app.catalog import PRODUCTS
-from app.database import Customer, Purchase, PurchaseItem, get_session_factory
+from app.database import Customer, ProfilePost, Purchase, PurchaseItem, get_session_factory
 from app.google_auth import google_client_id, read_google_profile
 from app.security import check_password, current_customer, db_session, hash_password, make_token
 
@@ -49,12 +49,53 @@ class PurchaseIn(BaseModel):
     items: list[ItemIn] = Field(min_length=1, max_length=30)
 
 
+class ProfilePatch(BaseModel):
+    name: str | None = Field(default=None, min_length=2, max_length=60)
+    bio: str | None = Field(default=None, max_length=280)
+    avatar: str | None = None
+
+
+class PostIn(BaseModel):
+    image: str = Field(min_length=32)
+    caption: str = Field(default='', max_length=500)
+
+
+class PostPatch(BaseModel):
+    caption: str = Field(default='', max_length=500)
+
+
+MAX_AVATAR_LEN = 280_000
+MAX_POST_IMAGE_LEN = 700_000
+MAX_POSTS = 40
+
+
+def image_data_url(value: str, limit: int) -> str:
+    data = (value or '').strip()
+    if not data.startswith('data:image/') or ';base64,' not in data:
+        raise HTTPException(status_code=422, detail='Use uma foto JPG, PNG ou WebP.')
+    if len(data) > limit:
+        raise HTTPException(status_code=422, detail='Essa foto ficou grande demais. Tente outra.')
+    return data
+
+
 def customer_payload(customer: Customer):
     return {
         'id': customer.id,
         'name': customer.name,
         'email': customer.email,
         'coins': customer.coins,
+        'bio': customer.bio or '',
+        'avatar': customer.avatar_data,
+    }
+
+
+def post_payload(post: ProfilePost):
+    return {
+        'id': post.id,
+        'caption': post.caption,
+        'image': post.image_data,
+        'created_at': post.created_at.isoformat(),
+        'updated_at': post.updated_at.isoformat(),
     }
 
 
@@ -173,6 +214,79 @@ def google_login(body: GoogleIn, request: Request, session: Session = Depends(db
 @app.get('/me')
 def me(customer: Customer = Depends(current_customer)):
     return customer_payload(customer)
+
+
+@app.patch('/profile')
+def patch_profile(body: ProfilePatch, customer: Customer = Depends(current_customer), session: Session = Depends(db_session)):
+    if body.name is not None:
+        customer.name = body.name.strip()
+    if body.bio is not None:
+        customer.bio = body.bio.strip()
+    if body.avatar is not None:
+        if body.avatar == '':
+            customer.avatar_data = None
+        else:
+            customer.avatar_data = image_data_url(body.avatar, MAX_AVATAR_LEN)
+    session.commit()
+    session.refresh(customer)
+    return customer_payload(customer)
+
+
+@app.get('/profile/posts')
+def list_posts(customer: Customer = Depends(current_customer), session: Session = Depends(db_session)):
+    rows = session.scalars(
+        select(ProfilePost)
+        .where(ProfilePost.customer_id == customer.id)
+        .order_by(ProfilePost.created_at.desc())
+    ).all()
+    return [post_payload(row) for row in rows]
+
+
+@app.post('/profile/posts')
+def create_post(body: PostIn, customer: Customer = Depends(current_customer), session: Session = Depends(db_session)):
+    count = len(session.scalars(select(ProfilePost).where(ProfilePost.customer_id == customer.id)).all())
+    if count >= MAX_POSTS:
+        raise HTTPException(status_code=400, detail=f'O perfil já tem {MAX_POSTS} fotos. Apague uma para postar outra.')
+    post = ProfilePost(
+        id=str(uuid.uuid4()),
+        customer_id=customer.id,
+        image_data=image_data_url(body.image, MAX_POST_IMAGE_LEN),
+        caption=body.caption.strip(),
+    )
+    session.add(post)
+    session.commit()
+    session.refresh(post)
+    return post_payload(post)
+
+
+@app.patch('/profile/posts/{post_id}')
+def edit_post(
+    post_id: str,
+    body: PostPatch,
+    customer: Customer = Depends(current_customer),
+    session: Session = Depends(db_session),
+):
+    post = session.scalar(
+        select(ProfilePost).where(ProfilePost.id == post_id, ProfilePost.customer_id == customer.id)
+    )
+    if post is None:
+        raise HTTPException(status_code=404, detail='Não achei essa publicação.')
+    post.caption = body.caption.strip()
+    session.commit()
+    session.refresh(post)
+    return post_payload(post)
+
+
+@app.delete('/profile/posts/{post_id}')
+def delete_post(post_id: str, customer: Customer = Depends(current_customer), session: Session = Depends(db_session)):
+    post = session.scalar(
+        select(ProfilePost).where(ProfilePost.id == post_id, ProfilePost.customer_id == customer.id)
+    )
+    if post is None:
+        raise HTTPException(status_code=404, detail='Não achei essa publicação.')
+    session.delete(post)
+    session.commit()
+    return {'ok': True}
 
 
 @app.post('/coins')

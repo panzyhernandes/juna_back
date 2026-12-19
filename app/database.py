@@ -2,7 +2,7 @@ import os
 from datetime import datetime, timezone
 from pathlib import Path
 
-from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Integer, String, create_engine, text
+from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Integer, String, Text, create_engine, text
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship, sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -28,8 +28,11 @@ class Customer(Base):
     password_hash: Mapped[str] = mapped_column(String(255), nullable=True)
     google_id: Mapped[str] = mapped_column(String(255), unique=True, nullable=True)
     coins: Mapped[int] = mapped_column(Integer, default=0)
+    bio: Mapped[str] = mapped_column(String(280), default='')
+    avatar_data: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     purchases: Mapped[list['Purchase']] = relationship(back_populates='customer')
+    posts: Mapped[list['ProfilePost']] = relationship(back_populates='customer', cascade='all, delete-orphan')
 
 
 class Purchase(Base):
@@ -60,6 +63,28 @@ class PurchaseItem(Base):
     purchase: Mapped[Purchase] = relationship(back_populates='items')
 
 
+class ProfilePost(Base):
+    __tablename__ = 'profile_posts'
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    customer_id: Mapped[str] = mapped_column(ForeignKey('customers.id', ondelete='CASCADE'), index=True)
+    image_data: Mapped[str] = mapped_column(Text)
+    caption: Mapped[str] = mapped_column(String(500), default='')
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+    customer: Mapped[Customer] = relationship(back_populates='posts')
+
+
+def _sqlite_profile_columns(connection):
+    columns = {row[1] for row in connection.execute(text('pragma table_info(customers)'))}
+    if 'google_id' not in columns:
+        connection.execute(text('alter table customers add column google_id text'))
+    if 'bio' not in columns:
+        connection.execute(text("alter table customers add column bio text not null default ''"))
+    if 'avatar_data' not in columns:
+        connection.execute(text('alter table customers add column avatar_data text'))
+
+
 def database_url():
     raw = os.environ.get('DATABASE_URL', '').strip() or os.environ.get('url_database', '').strip()
     raw = raw.strip('"').strip("'")
@@ -83,15 +108,15 @@ def create_session_factory():
     if url.startswith('sqlite'):
         Base.metadata.create_all(engine)
         with engine.begin() as connection:
-            columns = {row[1] for row in connection.execute(text('pragma table_info(customers)'))}
-            if 'google_id' not in columns:
-                connection.execute(text('alter table customers add column google_id text'))
+            _sqlite_profile_columns(connection)
     else:
         statements = [part.strip() for part in SCHEMA.read_text(encoding='utf-8').split(';') if part.strip()]
         statements.extend([
             'alter table customers alter column password_hash drop not null',
             'alter table customers add column if not exists google_id text',
             'create unique index if not exists customers_google_id_key on customers (google_id)',
+            "alter table customers add column if not exists bio text not null default ''",
+            'alter table customers add column if not exists avatar_data text',
         ])
         with engine.begin() as connection:
             for statement in statements:
